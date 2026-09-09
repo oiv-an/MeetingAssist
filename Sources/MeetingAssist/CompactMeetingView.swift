@@ -8,7 +8,7 @@ struct CompactMeetingView: View {
     var centerPanel: () -> Void
 
     var body: some View {
-        GeometryReader { geometry in
+        GeometryReader { _ in
             VStack(spacing: 8) {
                 controller.frame(maxWidth: .infinity)
                 if !model.appearance.collapsed {
@@ -17,11 +17,6 @@ struct CompactMeetingView: View {
                         Text(error).font(.system(size: 12)).foregroundStyle(.orange)
                             .lineLimit(3).help(error).padding(10).frame(maxWidth: .infinity, alignment: .leading)
                             .background(.black.opacity(model.appearance.backgroundOpacity), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    if model.appearance.showsTranscript {
-                        TranscriptPane(model: model, compact: true,
-                            backgroundOpacity: model.appearance.backgroundOpacity, fontSize: model.appearance.fontSize)
-                            .frame(height: max(100, min(190, (geometry.size.height - 150) * 0.32)))
                     }
                     AnswerPane(model: model, compact: true,
                         backgroundOpacity: model.appearance.backgroundOpacity, fontSize: model.appearance.fontSize)
@@ -152,12 +147,12 @@ final class CircleDragView: NSView {
     }
 }
 
-private struct OverlayResizeHandle: NSViewRepresentable {
+struct OverlayResizeHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> OverlayResizeView { OverlayResizeView() }
     func updateNSView(_ view: OverlayResizeView, context: Context) {}
 }
 
-private final class OverlayResizeView: NSView {
+final class OverlayResizeView: NSView {
     private var start: (point: NSPoint, frame: NSRect)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }

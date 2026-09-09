@@ -50,7 +50,7 @@ struct AppearanceSettingsView: View {
                     .accessibilityLabel("Размер текста ответов и разговора")
                 Text("\(Int(model.appearance.fontSize))").monospacedDigit().frame(width: 24)
             }
-            Toggle("Показывать расшифровку разговора", isOn: $model.appearance.showsTranscript)
+            Toggle("Показывать соседнее окно распознавания", isOn: $model.appearance.showsTranscript)
             Toggle("Показывать ответы под кружком", isOn: Binding(
                 get: { !model.appearance.collapsed }, set: { model.appearance.collapsed = !$0 }))
             VStack(spacing: 10) {

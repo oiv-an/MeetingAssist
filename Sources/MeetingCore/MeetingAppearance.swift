@@ -13,6 +13,11 @@ public struct MeetingAppearance: Codable, Equatable, Sendable {
     public var height: Double = 570
     public var centerX: Double?
     public var topY: Double?
+    // Optional keys keep saved appearance from earlier releases readable.
+    public var transcriptWidth: Double?
+    public var transcriptHeight: Double?
+    public var transcriptCenterX: Double?
+    public var transcriptTopY: Double?
 
     public static let defaultsKey = "meetingAppearance"
     public init() {}
@@ -24,12 +29,23 @@ public struct MeetingAppearance: Codable, Equatable, Sendable {
         value.width = Self.clamp(width, to: 380...900, fallback: 540)
         value.height = Self.clamp(height, to: 390...1000, fallback: 570)
         if centerX?.isFinite != true || topY?.isFinite != true { value.centerX = nil; value.topY = nil }
+        if let transcriptWidth { value.transcriptWidth = Self.clamp(transcriptWidth, to: 300...900, fallback: 380) }
+        if let transcriptHeight { value.transcriptHeight = Self.clamp(transcriptHeight, to: 240...1000, fallback: 420) }
+        if transcriptCenterX?.isFinite != true || transcriptTopY?.isFinite != true {
+            value.transcriptCenterX = nil; value.transcriptTopY = nil
+        }
         return value
     }
 
     public var panelSize: CGSize {
         let value = normalized
         return value.collapsed ? CGSize(width: 104, height: 104) : CGSize(width: value.width, height: value.height)
+    }
+
+    public var transcriptPanelSize: CGSize {
+        let value = normalized
+        return CGSize(width: value.transcriptWidth ?? 380,
+            height: value.transcriptHeight ?? max(240, value.height - 150))
     }
 
     public static func load(from defaults: UserDefaults) -> Self {
@@ -48,6 +64,17 @@ public struct MeetingAppearance: Codable, Equatable, Sendable {
         backgroundOpacity = defaults.backgroundOpacity; fontSize = defaults.fontSize
         width = defaults.width; height = defaults.height
         showsTranscript = defaults.showsTranscript; collapsed = false
+        transcriptWidth = nil; transcriptHeight = nil; transcriptCenterX = nil; transcriptTopY = nil
+    }
+
+    /// Prefer a free side of the answers panel; keep the transcript reachable on small screens.
+    public static func transcriptFrame(size: CGSize, beside panel: CGRect, screen: CGRect) -> CGRect {
+        let width = min(size.width, screen.width), gap: CGFloat = 12
+        let rightSpace = screen.maxX - panel.maxX - gap
+        let leftSpace = panel.minX - screen.minX - gap
+        let useRight = rightSpace >= width || (leftSpace < width && rightSpace >= leftSpace)
+        let x = useRight ? panel.maxX + gap + width / 2 : panel.minX - gap - width / 2
+        return visibleFrame(size: size, topCenter: CGPoint(x: x, y: panel.maxY - 150), screen: screen)
     }
 
     /// Keep the entire panel reachable after a display is disconnected or its scale changes.

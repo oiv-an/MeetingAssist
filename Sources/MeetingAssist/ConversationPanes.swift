@@ -27,14 +27,29 @@ struct TranscriptPane: View {
     var compact = false
     var backgroundOpacity: Double = 1
     var fontSize: Double = 13
+    var onClose: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("РАЗГОВОР").font(.system(size: 10, weight: .semibold)).tracking(1.5)
+                Text(onClose == nil ? "РАЗГОВОР" : "РАСПОЗНАВАНИЕ")
+                    .font(.system(size: 10, weight: .semibold)).tracking(1.5).allowsHitTesting(false)
                 Spacer()
                 Text(model.blockCountText(model.store.lines.filter(\.isFinal).count))
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(.system(size: 10)).foregroundStyle(.secondary).allowsHitTesting(false)
+                if let onClose {
+                    Button(action: onClose) { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).help("Скрыть окно распознавания")
+                        .accessibilityLabel("Скрыть окно распознавания")
+                        .accessibilityIdentifier("close-transcript-panel")
+                }
+            }
+            .frame(height: onClose == nil ? nil : 22)
+            .background {
+                if onClose != nil {
+                    WindowDragArea(label: "Перетащить окно распознавания")
+                        .padding(.horizontal, -14).padding(.top, -14).padding(.bottom, -7)
+                }
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -107,6 +122,15 @@ struct AnswerPane: View {
                         .buttonStyle(.plain).help("Настройки встречи")
                         .accessibilityLabel("Настройки встречи")
                         .accessibilityIdentifier("compact-answer-settings")
+                    Button { model.appearance.showsTranscript.toggle() } label: {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(model.appearance.showsTranscript ? accent : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.appearance.showsTranscript ? "Скрыть окно распознавания" : "Показать распознавание в соседнем окне")
+                    .accessibilityLabel("Показать окно распознавания")
+                    .accessibilityValue(model.appearance.showsTranscript ? "Показано" : "Скрыто")
+                    .accessibilityIdentifier("compact-transcript-toggle")
                 }
                 if model.isDemo {
                     Text("ПРИМЕР").font(.system(size: 9, weight: .bold)).foregroundStyle(.orange)

@@ -12,12 +12,13 @@ private final class TransparentHostingView<Content: View>: NSHostingView<Content
     override var isOpaque: Bool { false }
 }
 
-/// Both windows retain the same model. Presentation changes never touch capture or API tasks.
+/// Every window retains the same model. Presentation changes never touch capture or API tasks.
 @MainActor
 final class MeetingWindowController: NSObject, NSWindowDelegate {
     let model: MeetingModel
     let fullWindow: NSWindow
     private(set) var panel: MeetingOverlayPanel?
+    private(set) var transcriptPanel: MeetingOverlayPanel?
     private var observations: [AnyCancellable] = []
     private var applyingFrame = false
 
@@ -57,8 +58,14 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
             // Order out, never close: drafts, the current stream and recording remain alive.
             fullWindow.orderOut(nil)
             if !panel.isVisible { panel.orderFrontRegardless() }
+            if appearance.showsTranscript && !appearance.collapsed {
+                let transcript = makeTranscriptPanelIfNeeded()
+                applyTranscriptFrame(appearance, beside: panel, to: transcript)
+                if !transcript.isVisible { transcript.orderFrontRegardless() }
+            } else { transcriptPanel?.orderOut(nil) }
         } else {
             panel?.orderOut(nil)
+            transcriptPanel?.orderOut(nil)
             if !fullWindow.isVisible {
                 fullWindow.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
@@ -87,6 +94,43 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
         return panel
     }
 
+    private func makeTranscriptPanelIfNeeded() -> MeetingOverlayPanel {
+        if let transcriptPanel { return transcriptPanel }
+        let transcript = MeetingOverlayPanel(contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+        transcript.title = "На встрече · Распознавание"
+        transcript.isReleasedWhenClosed = false
+        transcript.isOpaque = false; transcript.backgroundColor = .clear; transcript.hasShadow = false
+        transcript.isFloatingPanel = true; transcript.hidesOnDeactivate = false
+        transcript.becomesKeyOnlyIfNeeded = true; transcript.level = .floating
+        transcript.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        transcript.appearance = NSAppearance(named: .darkAqua)
+        let host = TransparentHostingView(rootView: CompactTranscriptView(model: model))
+        host.sizingOptions = []
+        host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
+        transcript.contentView = host; transcript.delegate = self
+        transcriptPanel = transcript
+        return transcript
+    }
+
+    private func applyTranscriptFrame(_ appearance: MeetingAppearance, beside panel: NSPanel,
+                                      to transcript: NSPanel) {
+        let appearance = appearance.normalized
+        let savedAnchor = appearance.transcriptCenterX.flatMap { x in appearance.transcriptTopY.map { CGPoint(x: x, y: $0) } }
+        let screen = savedAnchor.flatMap { point in
+            NSScreen.screens.first { $0.visibleFrame.contains(CGPoint(x: point.x, y: point.y - 50)) }
+        } ?? panel.screen ?? fullWindow.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        let area = screen.visibleFrame
+        let frame = savedAnchor.map {
+            MeetingAppearance.visibleFrame(size: appearance.transcriptPanelSize, topCenter: $0, screen: area)
+        } ?? MeetingAppearance.transcriptFrame(size: appearance.transcriptPanelSize, beside: panel.frame, screen: area)
+        applyingFrame = true
+        defer { applyingFrame = false }
+        transcript.minSize = NSSize(width: min(300, area.width), height: min(240, area.height))
+        transcript.maxSize = NSSize(width: min(900, area.width), height: min(1000, area.height))
+        if transcript.frame != frame { transcript.setFrame(frame, display: true) }
+    }
+
     private func applyFrame(_ appearance: MeetingAppearance, to panel: NSPanel) {
         let appearance = appearance.normalized
         let savedAnchor = appearance.centerX.flatMap { x in appearance.topY.map { CGPoint(x: x, y: $0) } }
@@ -111,16 +155,22 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) { rememberFrame(notification) }
 
     private func rememberFrame(_ notification: Notification) {
-        guard !applyingFrame, let moved = notification.object as? NSWindow, moved === panel else { return }
+        guard !applyingFrame, let moved = notification.object as? NSWindow else { return }
         var appearance = model.appearance
-        appearance.centerX = moved.frame.midX; appearance.topY = moved.frame.maxY
-        if !appearance.collapsed {
-            appearance.width = moved.frame.width; appearance.height = moved.frame.height
-        }
+        if moved === panel {
+            appearance.centerX = moved.frame.midX; appearance.topY = moved.frame.maxY
+            if !appearance.collapsed {
+                appearance.width = moved.frame.width; appearance.height = moved.frame.height
+            }
+        } else if moved === transcriptPanel {
+            appearance.transcriptCenterX = moved.frame.midX; appearance.transcriptTopY = moved.frame.maxY
+            appearance.transcriptWidth = moved.frame.width; appearance.transcriptHeight = moved.frame.height
+        } else { return }
         if appearance != model.appearance { model.appearance = appearance }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === transcriptPanel { model.appearance.showsTranscript = false; return false }
         if sender === panel { model.appearance.mode = .full; return false }
         // Preserve the app's explicit quit/export-wait flow when closing the full window.
         NSApp.terminate(nil)

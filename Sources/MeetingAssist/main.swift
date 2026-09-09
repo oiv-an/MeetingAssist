@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var permissionObserver: AnyCancellable?
     private var credentialObserver: AnyCancellable?
     private var modelDownloadObserver: AnyCancellable?
+    private var appearanceObserver: AnyCancellable?
     private var reportTask: DispatchWorkItem?
     private var demonstration = false
 
@@ -111,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.9.1"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.10.0"
         window.title = "На встрече · MeetingAssist \(version)"
         window.minSize = NSSize(width: 800, height: 740)
         if demo && arguments.contains("--narrow-preview") { window.setContentSize(NSSize(width: 800, height: 740)) }
@@ -166,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             permissionObserver = model.permissions.objectWillChange.sink { [weak self] in self?.scheduleLaunchReport() }
             credentialObserver = model.$credentialsReady.sink { [weak self] _ in self?.scheduleLaunchReport() }
             modelDownloadObserver = model.speechModel.objectWillChange.sink { [weak self] in self?.scheduleLaunchReport() }
+            appearanceObserver = model.$appearance.sink { [weak self] _ in self?.scheduleLaunchReport() }
             scheduleLaunchReport()
         }
         if arguments.contains("--probe-system-audio") && !demo {
@@ -199,7 +201,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func writeSnapshot(_ path: String) throws {
-        guard let view = (presentation?.visibleWindow ?? window)?.contentView,
+        try captureWindow(presentation?.visibleWindow ?? window, to: path)
+        if let transcript = presentation?.transcriptPanel, transcript.isVisible {
+            let sibling = URL(fileURLWithPath: path).deletingPathExtension().path + "-распознавание.png"
+            try captureWindow(transcript, to: sibling)
+        }
+    }
+
+    private func captureWindow(_ window: NSWindow?, to path: String) throws {
+        guard let view = window?.contentView,
               let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -293,6 +303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "displayMode": model.appearance.mode.rawValue,
             "compactWindowVisible": presentation?.panel?.isVisible == true,
             "compactWindowOpaque": presentation?.panel?.isOpaque ?? false,
+            "transcriptWindowVisible": presentation?.transcriptPanel?.isVisible == true,
+            "transcriptWindowOpaque": presentation?.transcriptPanel?.isOpaque ?? false,
             "settingsRequested": model.showSettings,
             "settingsSheetVisible": window.sheets.contains(where: { $0.isVisible }),
             "demo": demonstration,

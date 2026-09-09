@@ -2,16 +2,17 @@ import AppKit
 import SwiftUI
 
 struct WindowDragArea: NSViewRepresentable {
+    var label = "Перетащить панель ответов"
     func makeNSView(context: Context) -> HeaderDragView {
         let view = HeaderDragView()
         view.setAccessibilityElement(true)
         view.setAccessibilityRole(.group)
-        view.setAccessibilityLabel("Перетащить панель ответов")
+        view.setAccessibilityLabel(label)
         view.toolTip = "Потяните шапку, чтобы передвинуть окно"
         return view
     }
 
-    func updateNSView(_ view: HeaderDragView, context: Context) {}
+    func updateNSView(_ view: HeaderDragView, context: Context) { view.setAccessibilityLabel(label) }
 }
 
 final class HeaderDragView: NSView {
