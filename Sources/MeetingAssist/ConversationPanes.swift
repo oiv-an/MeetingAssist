@@ -143,8 +143,40 @@ struct AnswerPane: View {
             if let error = model.answerError { notice(error, color: .orange) }
             Divider()
             HStack {
-                TextField("Задача для ИИ или вопрос…", text: $model.manualQuestion)
+                TextField(compact ? "Задача для ИИ…" : "Задача для ИИ или вопрос…", text: $model.manualQuestion)
                     .textFieldStyle(.plain).font(.system(size: 12)).onSubmit(model.askNow)
+                if compact {
+                    Divider().frame(height: 16)
+                    Button(action: model.toggleListening) {
+                        Image(systemName: model.state == .listening ? "stop.fill" : "play.fill")
+                            .foregroundStyle(accent)
+                    }
+                    .controlSize(.small).disabled(model.busy)
+                    .accessibilityLabel(model.state == .listening ? "Остановить распознавание" : "Запустить распознавание сейчас")
+                    .accessibilityIdentifier("compact-start-recognition")
+                    .help(model.state == .listening ? "Остановить прослушивание и завершить распознавание" : "Запустить прослушивание и распознавание звука")
+                    Stepper(value: Binding(
+                        get: { model.autoSendBlockCount },
+                        set: {
+                            model.autoSendBlockCount = $0
+                            model.updateAutomaticSending()
+                        }
+                    ), in: 1...100) {
+                        HStack(spacing: 4) {
+                            if !model.automatic {
+                                Image(systemName: "pause.circle").foregroundStyle(.orange)
+                                    .accessibilityLabel("Автоотправка выключена")
+                            }
+                            Text(model.blockCountText(model.autoSendBlockCount)).monospacedDigit()
+                        }
+                    }
+                    .font(.system(size: 11)).controlSize(.small).fixedSize()
+                    .accessibilityLabel("Блоков перед автоотправкой в ИИ")
+                    .accessibilityIdentifier("compact-auto-send-blocks")
+                    .help(model.automatic
+                        ? "Отправлять в ИИ через указанное число готовых блоков. Пока ИИ отвечает, новые блоки собираются вместе."
+                        : "Автоотправка выключена в полном окне. Выбранный порог сохранится для следующего включения.")
+                }
                 Button(action: model.askNow) { Image(systemName: "arrow.up") }
                     .help("Отправить задачу вместе со всем накопленным разговором")
                     .disabled(!model.canSendNow)
