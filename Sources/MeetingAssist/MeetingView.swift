@@ -457,7 +457,7 @@ struct SettingsView: View {
     private var savingFields: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Папка для встреч").font(.headline)
-            Text("Кнопка «Сохранить встречу» создаёт здесь два файла: Markdown и JSON.")
+            Text("Кнопка «Сохранить встречу» создаёт четыре файла: беседу и отдельный журнал работы ИИ, каждый в Markdown и JSON.")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 12) {
                 Label(model.exportFolder?.path ?? "Папка не выбрана", systemImage: "folder")
@@ -470,14 +470,14 @@ struct SettingsView: View {
                 }
             }.padding(14).background(cardColor, in: RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 10) {
-                Label("Markdown (.md)", systemImage: "doc.text").font(.system(size: 13, weight: .medium))
-                Text("Контекст встречи, расшифровка и все ответы ИИ в удобном для чтения виде.")
+                Label("Беседа · .md и .json", systemImage: "doc.text").font(.system(size: 13, weight: .medium))
+                Text("Контекст встречи, полная расшифровка и все ответы ИИ.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
-                Label("JSON (.json)", systemImage: "curlybraces").font(.system(size: 13, weight: .medium))
-                Text("Те же данные со временем реплик, участниками, идентификаторами и статусами ответов.")
+                Label("Журнал ИИ · -ИИ.md и -ИИ.json", systemImage: "sparkles").font(.system(size: 13, weight: .medium))
+                Text("Разговор с запросами и ответами по времени. Видно, какие блоки вошли в каждый запрос, что ответил ИИ и завершился ли ответ. В JSON также сохранён полный текст запросов.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
-            Text("Папка запоминается после выбора. Каждое сохранение создаёт новую пару файлов с датой и временем. Сохранённые встречи остаются на диске после закрытия приложения.")
+            Text("Папка запоминается после выбора. Каждое сохранение создаёт новый комплект файлов с датой и временем. Сохранённые встречи остаются на диске после закрытия приложения.")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             if let error = model.exportError { Text(error).font(.caption).foregroundStyle(.orange) }
         }

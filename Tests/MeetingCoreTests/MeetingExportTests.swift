@@ -76,9 +76,12 @@ final class MeetingExportTests: XCTestCase {
         XCTAssertEqual(restored.transcript.first?.text, longText)
         XCTAssertTrue(source.markdown.contains(longText))
         XCTAssertTrue(source.markdown.contains("Блок 349"))
+        let journal = MeetingAIJournal(archive: source, requests: [])
+        XCTAssertEqual(try decoder().decode(MeetingAIJournal.self, from: journal.jsonData()).transcript, store.lines)
+        XCTAssertTrue(journal.markdown.contains(longText))
     }
 
-    func testSaveCreatesMatchingPairAndRepeatedSavePreservesPreviousFiles() throws {
+    func testSaveCreatesFourMatchingFilesAndRepeatedSavePreservesPreviousFiles() throws {
         let folder = try temporaryFolder()
         let firstArchive = archive()
         let first = try MeetingFileExporter.write(firstArchive, to: folder)
@@ -90,7 +93,27 @@ final class MeetingExportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: first.json), originalJSON)
         XCTAssertEqual(try String(contentsOf: first.markdown, encoding: .utf8), firstArchive.markdown)
         XCTAssertEqual(try decoder().decode(MeetingArchive.self, from: Data(contentsOf: second.json)), secondArchive)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 4)
+        let journal = try decoder().decode(MeetingAIJournal.self, from: Data(contentsOf: first.aiJSON))
+        XCTAssertEqual(journal, MeetingAIJournal(archive: firstArchive, requests: []))
+        XCTAssertEqual(try String(contentsOf: first.aiMarkdown, encoding: .utf8), journal.markdown)
+        XCTAssertEqual(first.aiJSON.deletingPathExtension(), first.aiMarkdown.deletingPathExtension())
+        for url in first.urls + second.urls {
+            let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+            XCTAssertEqual(permissions, 0o600)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 8)
+    }
+
+    func testExistingJournalAloneReservesStemForAllFourFiles() throws {
+        let folder = try temporaryFolder(), source = archive()
+        let first = try MeetingFileExporter.write(source, to: folder)
+        for url in first.urls where url != first.aiJSON { try FileManager.default.removeItem(at: url) }
+        let original = try Data(contentsOf: first.aiJSON)
+        let second = try MeetingFileExporter.write(source, to: folder)
+        XCTAssertTrue(second.markdown.lastPathComponent.contains(" (2).md"))
+        XCTAssertTrue(second.aiJSON.lastPathComponent.contains(" (2)-ИИ.json"))
+        XCTAssertEqual(try Data(contentsOf: first.aiJSON), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 5)
     }
 
     func testUnavailableFolderFailsWithoutCreatingAnAlternativeLocation() throws {

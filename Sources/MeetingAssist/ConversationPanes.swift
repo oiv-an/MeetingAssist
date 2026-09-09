@@ -42,7 +42,7 @@ struct TranscriptPane: View {
                         if model.store.lines.isEmpty {
                             empty("Речь появится здесь", detail: "Нажмите «Начать встречу». Приложение продолжит слушать до нажатия «Стоп».", symbol: "waveform")
                         }
-                        ForEach(Array(model.store.lines.suffix(300))) { line in
+                        ForEach(model.store.newestFirst()) { line in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(line.speaker.label)
@@ -57,15 +57,25 @@ struct TranscriptPane: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .onChange(of: model.store.lines.last?.text) { _, _ in
-                    if let id = model.store.lines.last?.id { proxy.scrollTo(id, anchor: .bottom) }
-                }
+                .onChange(of: model.store.lines.last?.id) { _, _ in showNewestTranscript(proxy) }
+                .onAppear { showNewestTranscript(proxy) }
+                .accessibilityIdentifier(compact ? "compact-transcript" : "full-transcript")
             }
             if !compact {
                 Text("Аудио обрабатывается на этом Mac")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }.padding(compact ? 14 : 16).modifier(ConversationSurface(opacity: backgroundOpacity, compact: compact))
+    }
+
+    private func showNewestTranscript(_ proxy: ScrollViewProxy) {
+        // New speech starts in the same place. Growing previews push history down without scrolling.
+        guard let newestID = model.store.lines.last?.id else { return }
+        DispatchQueue.main.async {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(newestID, anchor: .top) }
+        }
     }
 
     private func empty(_ title: String, detail: String, symbol: String) -> some View {

@@ -18,13 +18,17 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
     }
 
     public func jsonData() throws -> Data {
+        try Self.encoder().encode(self)
+    }
+
+    static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
             try container.encode(Self.timestamp(date))
         }
-        return try encoder.encode(self)
+        return encoder
     }
 
     public var markdown: String {
@@ -60,7 +64,7 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
         return sections.joined(separator: "\n\n") + "\n"
     }
 
-    private static func timestamp(_ date: Date) -> String {
+    static func timestamp(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date)
@@ -97,39 +101,50 @@ public enum MeetingExportFolder {
 public struct MeetingExportFiles: Sendable {
     public let markdown: URL
     public let json: URL
-    public var urls: [URL] { [markdown, json] }
+    public let aiMarkdown: URL
+    public let aiJSON: URL
+    public var urls: [URL] { [markdown, json, aiMarkdown, aiJSON] }
 }
 
 public enum MeetingFileExporter {
-    public static func write(_ archive: MeetingArchive, to folder: URL) throws -> MeetingExportFiles {
+    public static func write(_ archive: MeetingArchive, requests: [AIInteraction] = [],
+                             to folder: URL) throws -> MeetingExportFiles {
         try MeetingExportFolder.validate(folder)
         let manager = FileManager.default
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
         stamp.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let base = "Встреча-" + stamp.string(from: archive.savedAt)
+        let suffixes = [".md", ".json", "-ИИ.md", "-ИИ.json"]
         var stem = base, copy = 1
-        while manager.fileExists(atPath: folder.appendingPathComponent(stem + ".md").path) ||
-              manager.fileExists(atPath: folder.appendingPathComponent(stem + ".json").path) {
+        while suffixes.contains(where: { manager.fileExists(atPath: folder.appendingPathComponent(stem + $0).path) }) {
             copy += 1; stem = base + " (\(copy))"
         }
         let files = MeetingExportFiles(markdown: folder.appendingPathComponent(stem + ".md"),
-            json: folder.appendingPathComponent(stem + ".json"))
+            json: folder.appendingPathComponent(stem + ".json"),
+            aiMarkdown: folder.appendingPathComponent(stem + "-ИИ.md"),
+            aiJSON: folder.appendingPathComponent(stem + "-ИИ.json"))
+        let journal = MeetingAIJournal(archive: archive, requests: requests)
+        let data = try [Data(archive.markdown.utf8), archive.jsonData(),
+            Data(journal.markdown.utf8), journal.jsonData()]
         let staging = folder.appendingPathComponent(".MeetingAssist-export-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
-        let stagedMarkdown = staging.appendingPathComponent("meeting.md")
-        let stagedJSON = staging.appendingPathComponent("meeting.json")
-        // Prepare both complete files before publishing. moveItem never replaces existing files.
-        try Data(archive.markdown.utf8).write(to: stagedMarkdown, options: .atomic)
-        try archive.jsonData().write(to: stagedJSON, options: .atomic)
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagedMarkdown.path)
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagedJSON.path)
-        try manager.moveItem(at: stagedMarkdown, to: files.markdown)
-        do { try manager.moveItem(at: stagedJSON, to: files.json) }
-        catch {
-            try? manager.removeItem(at: files.markdown)
+        // Prepare all four snapshots before publishing. Never replace an existing file.
+        let staged = files.urls.map { staging.appendingPathComponent($0.lastPathComponent) }
+        for (url, contents) in zip(staged, data) {
+            try contents.write(to: url, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        var published: [URL] = []
+        do {
+            for (source, destination) in zip(staged, files.urls) {
+                try manager.moveItem(at: source, to: destination)
+                published.append(destination)
+            }
+        } catch {
+            for url in published { try? manager.removeItem(at: url) }
             throw error
         }
         return files

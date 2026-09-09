@@ -28,13 +28,19 @@ enum ExportCheck {
         let jsonText = String(decoding: firstJSON, as: UTF8.self)
         try check(jsonText.contains("Тестовая реплика") && jsonText.contains("Краткий ответ."), "Export lost conversation content")
         try check(!jsonText.contains(model.apiKey) && !jsonText.contains(model.apiURL), "Export leaked API configuration")
+        try check(first.urls.count == 4, "Export omitted the separate AI journal")
+        for url in first.urls {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            try check(text.contains("Тестовая реплика"), "One export lost the full conversation")
+            try check(!text.contains(model.apiKey) && !text.contains(model.apiURL), "An export leaked API configuration")
+        }
         model.store.upsert(.init(id: UUID(), speaker: .remote, startedAt: Date(), text: "Новая реплика", isFinal: false))
         await model.saveMeeting()
         guard let second = model.exportedFiles else { throw CheckError.failed("Missing second export") }
-        try check(first.json != second.json && model.exportError == nil, "Repeated save did not create a new pair")
+        try check(first.json != second.json && model.exportError == nil, "Repeated save did not create a new set")
         try check(try Data(contentsOf: first.json) == firstJSON, "Previous export was overwritten")
         try check(try String(contentsOf: second.markdown, encoding: .utf8).contains("Новая реплика"), "Second snapshot missed new speech")
-        print("EXPORT_MODEL_OK: Markdown + JSON, two snapshots, folder retained, credentials excluded")
+        print("EXPORT_MODEL_OK: conversation + AI journal in Markdown and JSON, two snapshots, folder retained, credentials excluded")
     }
 
     private enum CheckError: LocalizedError {

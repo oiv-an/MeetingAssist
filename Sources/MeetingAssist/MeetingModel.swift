@@ -19,6 +19,7 @@ final class MeetingModel: ObservableObject {
     @Published private(set) var exportedFiles: MeetingExportFiles?
     @Published var store = TranscriptStore()
     @Published var answerHistory = AnswerHistory()
+    private(set) var aiInteractions = AIInteractionLog()
     @Published var answering = false
     @Published var remoteLevel: Float = 0
     @Published var micLevel: Float = 0
@@ -114,7 +115,9 @@ final class MeetingModel: ObservableObject {
     }
     var hasAPI: Bool { (try? apiConfiguration.validate()) != nil }
     var answer: String { answerHistory.messages.first?.text ?? "" }
-    var hasTextToExport: Bool { !store.lines.isEmpty || answerHistory.messages.contains { !$0.text.isEmpty } }
+    var hasTextToExport: Bool {
+        !store.lines.isEmpty || !aiInteractions.requests.isEmpty || answerHistory.messages.contains { !$0.text.isEmpty }
+    }
     var canSendNow: Bool {
         let hasQuestion = !manualQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return !isDemo && state != .stopping && (hasQuestion || store.lines.contains(where: { $0.isFinal })) &&
@@ -450,29 +453,40 @@ final class MeetingModel: ObservableObject {
         let token = UUID(); answerID = token
         let configuration = apiConfiguration
         let history = store.history(excluding: Set(batch.lines.map(\.id)))
+        let systemInstructions = MeetingPrompt.instructions
         let input = MeetingPrompt.batchInput(brief: brief, history: history,
             batch: batch, previousAnswer: lastSuccessfulAnswer)
         let question = batch.instructions.isEmpty
             ? "По разговору · \(blockCountText(batch.lines.count))"
             : batch.instructions.joined(separator: "\n")
-        answerHistory.begin(id: token, question: question)
+        let createdAt = Date()
+        aiInteractions.begin(id: token, batch: batch, threshold: autoSendBlockCount,
+            context: String(brief.prefix(12_000)), history: history, previousAnswer: lastSuccessfulAnswer,
+            systemInstructions: systemInstructions, input: input, at: createdAt)
+        answerHistory.begin(id: token, question: question, at: createdAt)
         answerTask = Task {
             do {
                 let configuration = try await configurationWithKey(configuration)
                 try Task.checkCancellation()
                 guard answerID == token else { return }
-                lastRequestAt = Date(); lastRequestBlockCount = batch.lines.count; requestCount += 1
-                try await AnswerClient().stream(configuration: configuration, input: input) { [weak self] delta in
+                let sentAt = Date()
+                aiInteractions.markSent(id: token, at: sentAt)
+                lastRequestAt = sentAt; lastRequestBlockCount = batch.lines.count; requestCount += 1
+                try await AnswerClient().stream(configuration: configuration, input: input,
+                    instructions: systemInstructions) { [weak self] delta in
                     guard let self, self.answerID == token else { return }
+                    self.aiInteractions.append(delta, to: token)
                     self.answerHistory.append(delta, to: token)
                 }
                 guard !Task.isCancelled, answerID == token else { return }
                 lastSuccessfulAnswer = answer
+                aiInteractions.finish(id: token, status: .completed)
                 answerHistory.finish(id: token)
                 batches.complete(batch.id)
             } catch {
                 if !Task.isCancelled && answerID == token {
                     batches.fail(batch.id)
+                    aiInteractions.finish(id: token, status: .failed)
                     answerHistory.finish(id: token, interrupted: true)
                     answerError = error.localizedDescription + " Блоки сохранены. Нажмите «Отправить сейчас», чтобы повторить."
                 }
@@ -484,6 +498,7 @@ final class MeetingModel: ObservableObject {
     }
 
     func cancelAnswer() {
+        aiInteractions.finish(id: answerID, status: .cancelled)
         answerHistory.finish(id: answerID, interrupted: true)
         answerID = UUID()
         answerTask?.cancel(); answerTask = nil
@@ -495,7 +510,7 @@ final class MeetingModel: ObservableObject {
         runID = UUID(); cancelAnswer()
         batches = TranscriptBatcher(); lastSuccessfulAnswer = ""
         requestCount = 0; lastRequestAt = nil; lastRequestBlockCount = 0
-        store = TranscriptStore(); answerHistory = AnswerHistory()
+        store = TranscriptStore(); answerHistory = AnswerHistory(); aiInteractions = AIInteractionLog()
         error = nil; answerError = nil; asrSeconds = nil; isDemo = false
         meetingID = UUID(); exportNotice = nil; exportError = nil; exportedFiles = nil
     }
@@ -526,13 +541,14 @@ final class MeetingModel: ObservableObject {
         guard let folder = exportFolder else { return }
         let archive = MeetingArchive(meetingID: meetingID, context: brief,
             transcript: store.lines, answersNewestFirst: answerHistory.messages)
+        let requests = aiInteractions.requests
         isExporting = true; exportNotice = nil; exportError = nil
-        let task = Task.detached(priority: .utility) { try MeetingFileExporter.write(archive, to: folder) }
+        let task = Task.detached(priority: .utility) { try MeetingFileExporter.write(archive, requests: requests, to: folder) }
         exportTask = task
         defer { isExporting = false; exportTask = nil }
         do {
             exportedFiles = try await task.value
-            exportNotice = "Сохранено: Markdown + JSON"
+            exportNotice = "Сохранено: беседа и журнал ИИ · 4 файла"
         } catch {
             exportError = "Не удалось сохранить встречу: \(error.localizedDescription) Текст остаётся в приложении."
         }

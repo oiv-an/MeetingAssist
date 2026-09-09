@@ -25,6 +25,11 @@ public struct TranscriptStore: Sendable {
 
     public mutating func remove(id: UUID) { lines.removeAll { $0.id == id } }
 
+    /// Screen order only. The underlying conversation stays chronological for prompts and exports.
+    public func newestFirst(limit: Int = 300) -> [TranscriptLine] {
+        Array(lines.suffix(max(0, limit)).reversed())
+    }
+
     public mutating func upsert(_ line: TranscriptLine) {
         guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if let index = lines.firstIndex(where: { $0.id == line.id }) {

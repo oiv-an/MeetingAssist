@@ -16,9 +16,12 @@ if let index = arguments.firstIndex(of: "--test-export"), arguments.count > inde
 }
 if let index = arguments.firstIndex(of: "--test-batching"), arguments.count > index + 1 {
     let format: APIFormat = arguments.contains("--responses") ? .responses : .chatCompletions
+    let journalFolder = arguments.firstIndex(of: "--journal-fixture").flatMap {
+        arguments.count > $0 + 1 ? URL(fileURLWithPath: arguments[$0 + 1], isDirectory: true) : nil
+    }
     Task { @MainActor in
         do {
-            try await BatchingCheck.run(baseURL: arguments[index + 1], format: format)
+            try await BatchingCheck.run(baseURL: arguments[index + 1], format: format, journalFolder: journalFolder)
             exit(0)
         } catch { fputs("BATCHING_MODEL_FAILED: \(error.localizedDescription)\n", stderr); exit(1) }
     }
@@ -86,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let snapshot = arguments.firstIndex(of: "--snapshot").flatMap {
             arguments.count > $0 + 1 ? arguments[$0 + 1] : nil
         }
-        let demo = snapshot != nil || arguments.contains("--demo") || arguments.contains("--test-overlay")
+        let demo = snapshot != nil || arguments.contains("--demo") || arguments.contains("--test-overlay") || arguments.contains("--test-transcript")
         demonstration = demo
         let model = MeetingModel(loadSettings: !demo)
         self.model = model
@@ -108,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.9.0"
         window.title = "На встрече · MeetingAssist \(version)"
         window.minSize = NSSize(width: 800, height: 740)
         if demo && arguments.contains("--narrow-preview") { window.setContentSize(NSSize(width: 800, height: 740)) }
@@ -172,6 +175,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { @MainActor in
                 do { try await OverlayCheck.run(controller: presentation); NSApp.terminate(nil) }
                 catch { fputs("OVERLAY_CHECK_FAILED: \(error.localizedDescription)\n", stderr); exit(2) }
+            }
+        }
+        if let index = arguments.firstIndex(of: "--test-transcript"), arguments.count > index + 1 {
+            window.orderOut(nil)
+            Task { @MainActor in
+                do {
+                    try await TranscriptScrollCheck.run(folder: URL(fileURLWithPath: arguments[index + 1], isDirectory: true))
+                    NSApp.terminate(nil)
+                } catch { fputs("TRANSCRIPT_SCROLL_FAILED: \(error.localizedDescription)\n", stderr); exit(2) }
             }
         }
         if let snapshot {
