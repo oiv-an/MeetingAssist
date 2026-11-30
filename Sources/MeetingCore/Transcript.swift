@@ -11,10 +11,19 @@ public struct TranscriptLine: Identifiable, Sendable, Codable, Equatable {
     public let startedAt: Date
     public var text: String
     public var isFinal: Bool
+    /// Local RU ↔ EN translation shown under the original text.
+    public var translation: String?
 
-    public init(id: UUID, speaker: Speaker, startedAt: Date, text: String, isFinal: Bool) {
-        self.id = id; self.speaker = speaker; self.startedAt = startedAt
-        self.text = text; self.isFinal = isFinal
+    public init(
+        id: UUID, speaker: Speaker, startedAt: Date, text: String, isFinal: Bool,
+        translation: String? = nil
+    ) {
+        self.id = id
+        self.speaker = speaker
+        self.startedAt = startedAt
+        self.text = text
+        self.isFinal = isFinal
+        self.translation = translation
     }
 }
 
@@ -24,6 +33,13 @@ public struct TranscriptStore: Sendable {
     public init(capacity: Int = .max) { self.capacity = max(1, capacity) }
 
     public mutating func remove(id: UUID) { lines.removeAll { $0.id == id } }
+
+    /// Attaches a translation only if the line text has not changed since translation started.
+    public mutating func setTranslation(_ translation: String, id: UUID, sourceText: String) {
+        guard let index = lines.firstIndex(where: { $0.id == id }), lines[index].text == sourceText
+        else { return }
+        lines[index].translation = translation
+    }
 
     /// Screen order only. The underlying conversation stays chronological for prompts and exports.
     public func newestFirst(limit: Int = 300) -> [TranscriptLine] {
@@ -49,7 +65,8 @@ public struct TranscriptStore: Sendable {
         for line in lines.reversed() where line.isFinal {
             let value = "\(line.speaker.label): \(line.text)"
             if count + value.count + 1 > maxCharacters { break }
-            result.append(value); count += value.count + 1
+            result.append(value)
+            count += value.count + 1
         }
         return result.reversed().joined(separator: "\n")
     }

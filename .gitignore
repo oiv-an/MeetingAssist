@@ -20,3 +20,10 @@ __pycache__/
 *.pyc
 *.log
 .DS_Store
+
+# Local agent / editor state (never publish)
+CURRENT_TASK.md
+.lh/
+.vscode/
+.ivol/
+credentials.json

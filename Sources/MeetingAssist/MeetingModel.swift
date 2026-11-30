@@ -1,7 +1,7 @@
 import AppKit
-import SwiftUI
-import MeetingCore
 import Combine
+import MeetingCore
+import SwiftUI
 
 @MainActor
 final class MeetingModel: ObservableObject {
@@ -28,11 +28,33 @@ final class MeetingModel: ObservableObject {
     @Published var showTranscript = true
     @Published var appearance = MeetingAppearance() {
         didSet {
-            if savesAppearance && !isDemo && appearance != oldValue { appearance.save(to: defaults) }
+            if savesAppearance && !isDemo && appearance != oldValue {
+                appearance.save(to: defaults)
+            }
         }
     }
     @Published var isDemo = false
-    @Published var brief = ""
+    @Published var profiles: [ConversationProfile] = ConversationProfileStore.defaults()
+    @Published var activeProfileID = UUID()
+    @Published private(set) var translationEnabled = false
+    /// Non-nil while the system language download prompt should be shown.
+    @Published private(set) var translationDownload: TranslationDirection?
+    @Published private(set) var translationNotice: String?
+    private let translator = LocalTranslator()
+    private var pendingTranslations: [TranscriptLine] = []
+    private var attemptedDownloads: Set<String> = []
+
+    var activeProfile: ConversationProfile? { profiles.first { $0.id == activeProfileID } }
+    /// Context of the active profile. Kept as a property so prompts and exports stay unchanged.
+    var brief: String {
+        get { activeProfile?.brief ?? "" }
+        set {
+            guard let index = profiles.firstIndex(where: { $0.id == activeProfileID }) else {
+                return
+            }
+            profiles[index].brief = newValue
+        }
+    }
     @Published var mode: CaptureMode = .system
     @Published var microphoneUID = ""
     @Published var automatic = true
@@ -52,10 +74,13 @@ final class MeetingModel: ObservableObject {
     @Published private(set) var credentialsReady = false
     @Published var manualQuestion = ""
     @Published var asrSeconds: Double?
+    @Published var speechServerURL = SpeechServerClient.defaultURL
+    @Published var speechServerModel = SpeechServerModel.defaultModel.rawValue
+    @Published private(set) var speechBackend = ""
     let permissions: AudioPermissions
     let speechModel: SpeechModelInstaller
 
-    private let engine = ParakeetEngine()
+    private let engine = SpeechRecognizer()
     private var capture: MeetingAudioCapture?
     private var runID = UUID()
     private var timer: Timer?
@@ -87,55 +112,83 @@ final class MeetingModel: ObservableObject {
         KeychainStore.disableUserInteraction()
         permissions = AudioPermissions(preview: !loadSettings)
         speechModel = SpeechModelInstaller(preview: !loadSettings)
-        permissionsObserver = permissions.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
-        speechModelObserver = speechModel.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        permissionsObserver = permissions.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
+        speechModelObserver = speechModel.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
         guard loadSettings else { return }
         appearance = MeetingAppearance.load(from: defaults)
         exportFolder = MeetingExportFolder.load(from: defaults)
-        brief = defaults.string(forKey: "meetingBrief") ?? ""
+        let saved = ConversationProfileStore.load(from: defaults)
+        profiles = saved.profiles
+        activeProfileID = saved.activeID
+        translationEnabled = activeProfile?.translate ?? false
         mode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .system
         microphoneUID = defaults.string(forKey: "microphoneUID") ?? ""
         automatic = defaults.object(forKey: "automatic") as? Bool ?? true
-        autoSendBlockCount = min(100, max(1, defaults.object(forKey: "autoSendBlockCount") as? Int ?? 1))
+        autoSendBlockCount = min(
+            100, max(1, defaults.object(forKey: "autoSendBlockCount") as? Int ?? 1))
         alwaysOnTop = defaults.object(forKey: "alwaysOnTop") as? Bool ?? true
         highSensitivity = defaults.bool(forKey: "highSensitivity")
+        speechServerURL =
+            defaults.string(forKey: "speechServerURL") ?? SpeechServerClient.defaultURL
+        speechServerModel =
+            defaults.string(forKey: "speechServerModel") ?? SpeechServerModel.defaultModel.rawValue
         answerModel = defaults.string(forKey: "answerModel") ?? ""
         apiURL = defaults.string(forKey: "apiURL") ?? ""
-        apiFormat = APIFormat(rawValue: defaults.string(forKey: "apiFormat") ?? "") ?? .chatCompletions
-        reasoningEffort = ReasoningEffort(rawValue: defaults.string(forKey: "reasoningEffort") ?? "") ?? .serverDefault
+        apiFormat =
+            APIFormat(rawValue: defaults.string(forKey: "apiFormat") ?? "") ?? .chatCompletions
+        reasoningEffort =
+            ReasoningEffort(rawValue: defaults.string(forKey: "reasoningEffort") ?? "")
+            ?? .serverDefault
         let configuration = apiConfiguration
         Task { _ = try? await configurationWithKey(configuration) }
     }
 
     var canStart: Bool { state == .idle && !permissions.requesting && !speechModel.downloading }
-    var busy: Bool { state == .preparing || state == .stopping || permissions.requesting || speechModel.downloading }
+    var busy: Bool {
+        state == .preparing || state == .stopping || permissions.requesting
+            || speechModel.downloading
+    }
     var apiConfiguration: APIConfiguration {
-        APIConfiguration(url: apiURL, format: apiFormat, model: answerModel, key: apiKey,
+        APIConfiguration(
+            url: apiURL, format: apiFormat, model: answerModel, key: apiKey,
             reasoningEffort: reasoningEffort)
     }
     var hasAPI: Bool { (try? apiConfiguration.validate()) != nil }
     var answer: String { answerHistory.messages.first?.text ?? "" }
     var hasTextToExport: Bool {
-        !store.lines.isEmpty || !aiInteractions.requests.isEmpty || answerHistory.messages.contains { !$0.text.isEmpty }
+        !store.lines.isEmpty || !aiInteractions.requests.isEmpty
+            || answerHistory.messages.contains { !$0.text.isEmpty }
     }
     var canSendNow: Bool {
         let hasQuestion = !manualQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return !isDemo && state != .stopping && (hasQuestion || store.lines.contains(where: { $0.isFinal })) &&
-            (!answering || batches.pendingCount > 0 || hasQuestion)
+        return !isDemo && state != .stopping
+            && (hasQuestion || store.lines.contains(where: { $0.isFinal }))
+            && (!answering || batches.pendingCount > 0 || hasQuestion)
     }
     var sendingStatus: String {
-        if batches.waitingForRetry { return "Ждут повторной отправки: \(blockCountText(batches.pendingCount))" }
+        if batches.waitingForRetry {
+            return "Ждут повторной отправки: \(blockCountText(batches.pendingCount))"
+        }
         if answering {
-            return "В запросе: \(blockCountText(batches.inFlight?.lines.count ?? 0)) · накоплено новых: \(batches.pendingCount)"
+            return
+                "В запросе: \(blockCountText(batches.inFlight?.lines.count ?? 0)) · накоплено новых: \(batches.pendingCount)"
         }
         if !automatic { return "Вручную · накоплено: \(blockCountText(batches.pendingCount))" }
         if !hasAPI && !isDemo { return "Накоплено: \(batches.pendingCount) · подключите API" }
-        return "Накоплено: \(batches.pendingCount) / \(autoSendBlockCount) · обработано ИИ: \(batches.completedBlockCount)"
+        return
+            "Накоплено: \(batches.pendingCount) / \(autoSendBlockCount) · обработано ИИ: \(batches.completedBlockCount)"
     }
 
     func blockCountText(_ count: Int) -> String {
-        let lastTwo = count % 100, last = count % 10
-        let word = (11...14).contains(lastTwo) ? "блоков" : (last == 1 ? "блок" : ((2...4).contains(last) ? "блока" : "блоков"))
+        let lastTwo = count % 100
+        let last = count % 10
+        let word =
+            (11...14).contains(lastTwo)
+            ? "блоков" : (last == 1 ? "блок" : ((2...4).contains(last) ? "блока" : "блоков"))
         return "\(count) \(word)"
     }
 
@@ -156,8 +209,11 @@ final class MeetingModel: ObservableObject {
         if state == .idle { status = "Готов к встрече" }
     }
 
-    func configurationWithKey(_ configuration: APIConfiguration, useSavedKey: Bool = true) async throws -> APIConfiguration {
-        guard useSavedKey, configuration.key.isEmpty, let scope = configuration.credentialScope else { return configuration }
+    func configurationWithKey(_ configuration: APIConfiguration, useSavedKey: Bool = true)
+        async throws -> APIConfiguration
+    {
+        guard useSavedKey, configuration.key.isEmpty, let scope = configuration.credentialScope
+        else { return configuration }
         var resolved = configuration
         if scope == apiConfiguration.credentialScope && credentialsReady {
             if let credentialFailure { throw AnswerAPIError.message(credentialFailure) }
@@ -165,21 +221,25 @@ final class MeetingModel: ObservableObject {
             return resolved
         }
         let task: Task<String, Error>
-        if let existing = credentialLoads[scope] { task = existing }
-        else {
+        if let existing = credentialLoads[scope] {
+            task = existing
+        } else {
             task = Task { try await KeychainStore.load(scope: scope) }
             credentialLoads[scope] = task
         }
         do {
             resolved.key = try await task.value
             if scope == apiConfiguration.credentialScope && !credentialsReady {
-                apiKey = resolved.key; credentialsReady = true
-                credentialFailure = nil; credentialNotice = nil
+                apiKey = resolved.key
+                credentialsReady = true
+                credentialFailure = nil
+                credentialNotice = nil
             }
             return resolved
         } catch {
             if scope == apiConfiguration.credentialScope && !credentialsReady {
-                credentialsReady = true; credentialFailure = error.localizedDescription
+                credentialsReady = true
+                credentialFailure = error.localizedDescription
                 credentialNotice = error.localizedDescription
             }
             throw error
@@ -187,7 +247,10 @@ final class MeetingModel: ObservableObject {
     }
 
     func saveSettings(configuration: APIConfiguration, updateKey: Bool) async {
-        guard !isDemo else { showSettings = false; return }
+        guard !isDemo else {
+            showSettings = false
+            return
+        }
         guard !savingSettings else { return }
         savingSettings = true
         defer { savingSettings = false }
@@ -199,7 +262,8 @@ final class MeetingModel: ObservableObject {
                         try await KeychainStore.store(configuration.key, scope: scope)
                         credentialNotice = nil
                     } catch {
-                        credentialNotice = "Ключ работает до закрытия приложения. Сохранить его без системного пароля сейчас не удалось."
+                        credentialNotice =
+                            "Ключ работает до закрытия приложения. Сохранить его без системного пароля сейчас не удалось."
                     }
                 }
             } else if !configuration.key.isEmpty {
@@ -207,26 +271,35 @@ final class MeetingModel: ObservableObject {
             }
             let sameServer = configuration.credentialScope == apiConfiguration.credentialScope
             if updateKey {
-                apiKey = configuration.key; credentialsReady = true; credentialFailure = nil
-                if let scope = configuration.credentialScope { credentialLoads[scope] = Task { configuration.key } }
+                apiKey = configuration.key
+                credentialsReady = true
+                credentialFailure = nil
+                if let scope = configuration.credentialScope {
+                    credentialLoads[scope] = Task { configuration.key }
+                }
+            } else if !sameServer {
+                apiKey = ""
+                credentialsReady = false
+                credentialFailure = nil
             }
-            else if !sameServer {
-                apiKey = ""; credentialsReady = false; credentialFailure = nil
-            }
-            apiURL = configuration.url; apiFormat = configuration.format
+            apiURL = configuration.url
+            apiFormat = configuration.format
             answerModel = configuration.model
             reasoningEffort = configuration.reasoningEffort
             if !sameServer && !updateKey {
-                do { _ = try await configurationWithKey(apiConfiguration) }
-                catch { credentialNotice = error.localizedDescription }
+                do { _ = try await configurationWithKey(apiConfiguration) } catch {
+                    credentialNotice = error.localizedDescription
+                }
             }
-            defaults.set(brief, forKey: "meetingBrief")
+            saveProfiles()
             defaults.set(mode.rawValue, forKey: "captureMode")
             defaults.set(microphoneUID, forKey: "microphoneUID")
             defaults.set(automatic, forKey: "automatic")
             defaults.set(autoSendBlockCount, forKey: "autoSendBlockCount")
             defaults.set(alwaysOnTop, forKey: "alwaysOnTop")
             defaults.set(highSensitivity, forKey: "highSensitivity")
+            defaults.set(speechServerURL, forKey: "speechServerURL")
+            defaults.set(speechServerModel, forKey: "speechServerModel")
             defaults.set(answerModel, forKey: "answerModel")
             defaults.set(apiURL, forKey: "apiURL")
             defaults.set(apiFormat.rawValue, forKey: "apiFormat")
@@ -237,9 +310,97 @@ final class MeetingModel: ObservableObject {
         } catch { settingsError = error.localizedDescription }
     }
 
+    // MARK: Conversation profiles
+
+    func saveProfiles() {
+        guard !isDemo, savesAppearance else { return }
+        ConversationProfileStore.save(profiles, activeID: activeProfileID, to: defaults)
+    }
+
+    /// One click: choose the profile and start listening right away.
+    func activate(_ profile: ConversationProfile) {
+        activeProfileID = profile.id
+        translationEnabled = profile.translate
+        saveProfiles()
+        if translationEnabled { translateRecentLines() }
+        if state == .idle { start() } else { sendNextBatchIfReady() }
+    }
+
+    func addProfile() {
+        let profile = ConversationProfile(name: "Новый профиль")
+        profiles.append(profile)
+        activeProfileID = profile.id
+        saveProfiles()
+    }
+
+    func deleteProfile(_ id: UUID) {
+        guard profiles.count > 1 else { return }
+        profiles.removeAll { $0.id == id }
+        if activeProfileID == id {
+            activeProfileID = profiles[0].id
+            translationEnabled = profiles[0].translate
+        }
+        saveProfiles()
+    }
+
+    // MARK: Local translation
+
+    func toggleTranslation() {
+        translationEnabled.toggle()
+        translationNotice = nil
+        if translationEnabled { translateRecentLines() }
+    }
+
+    private func translateRecentLines() {
+        for line in store.lines.suffix(20) where line.isFinal && line.translation == nil {
+            translate(line)
+        }
+    }
+
+    private func translate(_ line: TranscriptLine) {
+        guard translationEnabled, !isDemo else { return }
+        guard LocalTranslator.isSupported else {
+            translationNotice = "Локальный перевод доступен в macOS 26 и новее."
+            return
+        }
+        guard let direction = TranslationDirection.detect(line.text) else { return }
+        let translator = translator
+        Task {
+            do {
+                let result = try await translator.translate(line.text, direction: direction)
+                store.setTranslation(result, id: line.id, sourceText: line.text)
+            } catch LocalTranslator.Failure.notInstalled(let missing) {
+                pendingTranslations.append(line)
+                let key = missing.source + missing.target
+                if translationDownload == nil && !attemptedDownloads.contains(key) {
+                    attemptedDownloads.insert(key)
+                    translationNotice = "Скачайте языки перевода в системном окне."
+                    translationDownload = missing
+                } else if translationDownload == nil {
+                    translationNotice =
+                        "Языки перевода не установлены: Системные настройки → Основные → Язык и регион → Языки перевода."
+                }
+            } catch {
+                translationNotice = "Ошибка перевода: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func translationDownloadFinished(error: Error?) async {
+        translationDownload = nil
+        if let error {
+            translationNotice = "Языки перевода не скачаны: \(error.localizedDescription)"
+            return
+        }
+        translationNotice = nil
+        await translator.reset()
+        let lines = pendingTranslations
+        pendingTranslations = []
+        for line in lines { translate(line) }
+    }
+
     func toggleListening() {
-        if state == .listening { Task { await stop() } }
-        else if state == .idle { start() }
+        if state == .listening { Task { await stop() } } else if state == .idle { start() }
     }
 
     func openModelSettings() {
@@ -249,13 +410,12 @@ final class MeetingModel: ObservableObject {
 
     private func start() {
         guard canStart else { return }
-        if isDemo { clear(); isDemo = false; permissions.leavePreview() }
-        speechModel.refresh()
-        guard speechModel.installed else {
-            status = "Сначала скачайте модель распознавания"
-            openModelSettings()
-            return
+        if isDemo {
+            clear()
+            isDemo = false
+            permissions.leavePreview()
         }
+        speechModel.refresh()
         permissions.refresh()
         guard permissions.access.canAttemptCapture(mode) else {
             error = nil
@@ -263,21 +423,35 @@ final class MeetingModel: ObservableObject {
             return
         }
         state = .preparing
-        status = "Загружаю локальную модель…"
-        error = nil; overloadReported = false
+        status = "Подключаю распознавание…"
+        error = nil
+        overloadReported = false
         runID = UUID()
         let token = runID
         let selectedMode = mode
         let selectedMic = microphoneUID
+        let serverURL = speechServerURL
+        let serverModel = speechServerModel
+        let modelInstalled = speechModel.installed
         Task {
             do {
-                try await engine.prepare()
+                await engine.configure(url: serverURL, model: serverModel)
+                let backend: SpeechRecognizer.Backend
+                do {
+                    backend = try await engine.prepare()
+                } catch  where !modelInstalled {
+                    throw MeetingError.message(
+                        "Сервер распознавания \(serverURL) недоступен, а встроенная модель Parakeet v3 не скачана. Запустите сервер или скачайте модель в «Настройки → Звук»."
+                    )
+                }
                 guard token == runID else { return }
+                speechBackend = Self.backendLabel(backend)
                 status = "Подключаю звук…"
                 let start = Date()
                 startedAt = start
                 segmenters = [:]
-                receivedSamples = [:]; lastLevelUpdate = [:]
+                receivedSamples = [:]
+                lastLevelUpdate = [:]
                 let input = MeetingAudioCapture()
                 input.onSamples = { [weak self] speaker, samples in
                     DispatchQueue.main.async {
@@ -294,9 +468,13 @@ final class MeetingModel: ObservableObject {
                 }
                 capture = input
                 try await input.start(mode: selectedMode, microphoneUID: selectedMic)
-                guard token == runID else { await input.stop(); return }
+                guard token == runID else {
+                    await input.stop()
+                    return
+                }
                 state = .listening
-                status = selectedMode == .system ? "Слушаю звук Mac" : "Слушаю · распознавание на Mac"
+                status =
+                    (selectedMode == .system ? "Слушаю звук Mac" : "Слушаю") + " · \(speechBackend)"
                 if selectedMode.usesSystemAudio { permissions.captureStarted() }
                 permissions.refresh()
                 let clock = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -312,8 +490,10 @@ final class MeetingModel: ObservableObject {
                     permissions.captureFailed(captureError)
                     self.error = nil
                 }
-                await capture?.stop(); capture = nil
-                state = .idle; status = "Не удалось начать встречу"
+                await capture?.stop()
+                capture = nil
+                state = .idle
+                status = "Не удалось начать встречу"
                 permissions.refresh()
             }
         }
@@ -329,10 +509,14 @@ final class MeetingModel: ObservableObject {
             if speaker == .remote { remoteLevel = level } else { micLevel = level }
             lastLevelUpdate[speaker] = now
         }
-        let threshold: Float = speaker == .remote
+        let threshold: Float =
+            speaker == .remote
             ? (highSensitivity ? 0.0003 : 0.001) : (highSensitivity ? 0.0002 : 0.0007)
-        var segmenter = segmenters[speaker] ?? SpeechSegmenter(threshold: threshold,
-            sessionStart: now.addingTimeInterval(-Double(samples.count) / 16000))
+        var segmenter =
+            segmenters[speaker]
+            ?? SpeechSegmenter(
+                threshold: threshold,
+                sessionStart: now.addingTimeInterval(-Double(samples.count) / 16000))
         let finished = segmenter.append(samples)
         segmenters[speaker] = segmenter
         for chunk in finished {
@@ -342,7 +526,8 @@ final class MeetingModel: ObservableObject {
         pump()
         if finalJobs.count > 24 && !overloadReported {
             overloadReported = true
-            error = "Распознавание отстаёт от разговора. Прослушивание остановлено; накопленные реплики будут обработаны."
+            error =
+                "Распознавание отстаёт от разговора. Прослушивание остановлено; накопленные реплики будут обработаны."
             Task { await stop() }
         }
     }
@@ -359,7 +544,8 @@ final class MeetingModel: ObservableObject {
             }
         }
         if let start = startedAt, Date().timeIntervalSince(start) > 10,
-           mode != .system, receivedSamples[.me, default: 0] == 0 {
+            mode != .system, receivedSamples[.me, default: 0] == 0
+        {
             error = "От микрофона не поступает звук. Проверьте разрешение и выбранное устройство."
             Task { await stop() }
         }
@@ -369,13 +555,18 @@ final class MeetingModel: ObservableObject {
     private func pump() {
         guard !recognizing else { return }
         let job: (Speaker, SpeechChunk)
-        if !finalJobs.isEmpty { job = finalJobs.removeFirst() }
-        else if let preview = previews.removeValue(forKey: nextPreviewSpeaker) {
+        if !finalJobs.isEmpty {
+            job = finalJobs.removeFirst()
+        } else if let preview = previews.removeValue(forKey: nextPreviewSpeaker) {
             job = (nextPreviewSpeaker, preview)
             nextPreviewSpeaker = nextPreviewSpeaker == .remote ? .me : .remote
         } else if let speaker = Speaker.allCases.first(where: { previews[$0] != nil }),
-                  let preview = previews.removeValue(forKey: speaker) { job = (speaker, preview) }
-        else { return }
+            let preview = previews.removeValue(forKey: speaker)
+        {
+            job = (speaker, preview)
+        } else {
+            return
+        }
         recognizing = true
         let token = runID
         recognitionTask = Task {
@@ -384,11 +575,18 @@ final class MeetingModel: ObservableObject {
                 let text = try await engine.transcribe(job.1.samples)
                 guard token == runID else { return }
                 asrSeconds = Date().timeIntervalSince(start)
+                let label = Self.backendLabel(await engine.backend)
+                if label != speechBackend, state == .listening {
+                    speechBackend = label
+                    status = "Слушаю · \(label)"
+                }
                 if text.isEmpty && job.1.isFinal {
                     store.remove(id: job.1.id)
                 } else if !text.isEmpty {
-                    acceptRecognizedLine(TranscriptLine(id: job.1.id, speaker: job.0,
-                        startedAt: job.1.startedAt, text: text, isFinal: job.1.isFinal))
+                    acceptRecognizedLine(
+                        TranscriptLine(
+                            id: job.1.id, speaker: job.0,
+                            startedAt: job.1.startedAt, text: text, isFinal: job.1.isFinal))
                 }
             } catch {
                 guard token == runID else { return }
@@ -401,10 +599,21 @@ final class MeetingModel: ObservableObject {
         }
     }
 
+    static func backendLabel(_ backend: SpeechRecognizer.Backend) -> String {
+        switch backend {
+        case .server(let model):
+            return "сервер \(SpeechServerModel(rawValue: model)?.title ?? model)"
+        case .parakeet:
+            return "Parakeet v3 на Mac"
+        }
+    }
+
     func stop() async {
         guard state == .listening else { return }
-        state = .stopping; status = "Завершаю распознавание…"
-        timer?.invalidate(); timer = nil
+        state = .stopping
+        status = "Завершаю распознавание…"
+        timer?.invalidate()
+        timer = nil
         cancelAnswer()
         await capture?.stop()
         capture = nil
@@ -422,12 +631,15 @@ final class MeetingModel: ObservableObject {
         while recognizing || !finalJobs.isEmpty {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        state = .idle; status = "Прослушивание остановлено"
-        remoteLevel = 0; micLevel = 0
+        state = .idle
+        status = "Прослушивание остановлено"
+        remoteLevel = 0
+        micLevel = 0
     }
 
     func acceptRecognizedLine(_ line: TranscriptLine) {
         store.upsert(line)
+        if line.isFinal && translationEnabled { translate(line) }
         batches.enqueue(line)
         if line.isFinal { sendNextBatchIfReady() }
     }
@@ -436,32 +648,47 @@ final class MeetingModel: ObservableObject {
         guard !isDemo, state != .stopping else { return }
         let manual = manualQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !manual.isEmpty || store.lines.contains(where: { $0.isFinal }) else {
-            answerError = "Сначала дождитесь готового блока или введите задачу для ИИ."; return
+            answerError = "Сначала дождитесь готового блока или введите задачу для ИИ."
+            return
         }
-        guard hasAPI else { settingsSection = .api; showSettings = true; return }
+        guard hasAPI else {
+            settingsSection = .api
+            showSettings = true
+            return
+        }
         manualQuestion = ""
-        batches.requestManually(manual.isEmpty
-            ? "Дай краткий результат по задаче пользователя с учётом накопленного разговора. Без вступлений." : manual)
+        batches.requestManually(
+            manual.isEmpty
+                ? "Дай краткий результат по задаче пользователя с учётом накопленного разговора. Без вступлений."
+                : manual)
         sendNextBatchIfReady()
     }
 
     private func sendNextBatchIfReady() {
         guard hasAPI, !isDemo, !answering, state != .stopping,
-              let batch = batches.begin(threshold: autoSendBlockCount,
-                  allowAutomatic: automatic && state == .listening) else { return }
-        answering = true; answerError = nil
-        let token = UUID(); answerID = token
+            let batch = batches.begin(
+                threshold: autoSendBlockCount,
+                allowAutomatic: automatic && (activeProfile?.useAI ?? true) && state == .listening)
+        else { return }
+        answering = true
+        answerError = nil
+        let token = UUID()
+        answerID = token
         let configuration = apiConfiguration
         let history = store.history(excluding: Set(batch.lines.map(\.id)))
         let systemInstructions = MeetingPrompt.instructions
-        let input = MeetingPrompt.batchInput(brief: brief, history: history,
+        let input = MeetingPrompt.batchInput(
+            brief: brief, history: history,
             batch: batch, previousAnswer: lastSuccessfulAnswer)
-        let question = batch.instructions.isEmpty
+        let question =
+            batch.instructions.isEmpty
             ? "По разговору · \(blockCountText(batch.lines.count))"
             : batch.instructions.joined(separator: "\n")
         let createdAt = Date()
-        aiInteractions.begin(id: token, batch: batch, threshold: autoSendBlockCount,
-            context: String(brief.prefix(12_000)), history: history, previousAnswer: lastSuccessfulAnswer,
+        aiInteractions.begin(
+            id: token, batch: batch, threshold: autoSendBlockCount,
+            context: String(brief.prefix(12_000)), history: history,
+            previousAnswer: lastSuccessfulAnswer,
             systemInstructions: systemInstructions, input: input, at: createdAt)
         answerHistory.begin(id: token, question: question, at: createdAt)
         answerTask = Task {
@@ -471,9 +698,13 @@ final class MeetingModel: ObservableObject {
                 guard answerID == token else { return }
                 let sentAt = Date()
                 aiInteractions.markSent(id: token, at: sentAt)
-                lastRequestAt = sentAt; lastRequestBlockCount = batch.lines.count; requestCount += 1
-                try await AnswerClient().stream(configuration: configuration, input: input,
-                    instructions: systemInstructions) { [weak self] delta in
+                lastRequestAt = sentAt
+                lastRequestBlockCount = batch.lines.count
+                requestCount += 1
+                try await AnswerClient().stream(
+                    configuration: configuration, input: input,
+                    instructions: systemInstructions
+                ) { [weak self] delta in
                     guard let self, self.answerID == token else { return }
                     self.aiInteractions.append(delta, to: token)
                     self.answerHistory.append(delta, to: token)
@@ -488,11 +719,14 @@ final class MeetingModel: ObservableObject {
                     batches.fail(batch.id)
                     aiInteractions.finish(id: token, status: .failed)
                     answerHistory.finish(id: token, interrupted: true)
-                    answerError = error.localizedDescription + " Блоки сохранены. Нажмите «Отправить сейчас», чтобы повторить."
+                    answerError =
+                        error.localizedDescription
+                        + " Блоки сохранены. Нажмите «Отправить сейчас», чтобы повторить."
                 }
             }
             guard answerID == token else { return }
-            answering = false; answerTask = nil
+            answering = false
+            answerTask = nil
             sendNextBatchIfReady()
         }
     }
@@ -501,18 +735,32 @@ final class MeetingModel: ObservableObject {
         aiInteractions.finish(id: answerID, status: .cancelled)
         answerHistory.finish(id: answerID, interrupted: true)
         answerID = UUID()
-        answerTask?.cancel(); answerTask = nil
-        batches.cancel(); answering = false
+        answerTask?.cancel()
+        answerTask = nil
+        batches.cancel()
+        answering = false
     }
 
     func clear() {
         guard state == .idle, !isExporting else { return }
-        runID = UUID(); cancelAnswer()
-        batches = TranscriptBatcher(); lastSuccessfulAnswer = ""
-        requestCount = 0; lastRequestAt = nil; lastRequestBlockCount = 0
-        store = TranscriptStore(); answerHistory = AnswerHistory(); aiInteractions = AIInteractionLog()
-        error = nil; answerError = nil; asrSeconds = nil; isDemo = false
-        meetingID = UUID(); exportNotice = nil; exportError = nil; exportedFiles = nil
+        runID = UUID()
+        cancelAnswer()
+        batches = TranscriptBatcher()
+        lastSuccessfulAnswer = ""
+        requestCount = 0
+        lastRequestAt = nil
+        lastRequestBlockCount = 0
+        store = TranscriptStore()
+        answerHistory = AnswerHistory()
+        aiInteractions = AIInteractionLog()
+        error = nil
+        answerError = nil
+        asrSeconds = nil
+        isDemo = false
+        meetingID = UUID()
+        exportNotice = nil
+        exportError = nil
+        exportedFiles = nil
     }
 
     func chooseExportFolder() {
@@ -520,12 +768,13 @@ final class MeetingModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.title = "Папка для сохранения встреч"
         panel.prompt = "Выбрать"
-        panel.canChooseDirectories = true; panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
         panel.directoryURL = exportFolder
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        do { try setExportFolder(folder) }
-        catch { exportError = error.localizedDescription }
+        do { try setExportFolder(folder) } catch { exportError = error.localizedDescription }
     }
 
     func setExportFolder(_ folder: URL) throws {
@@ -539,30 +788,43 @@ final class MeetingModel: ObservableObject {
         guard hasTextToExport, !isExporting else { return }
         if exportFolder == nil { chooseExportFolder() }
         guard let folder = exportFolder else { return }
-        let archive = MeetingArchive(meetingID: meetingID, context: brief,
+        let archive = MeetingArchive(
+            meetingID: meetingID, context: brief,
             transcript: store.lines, answersNewestFirst: answerHistory.messages)
         let requests = aiInteractions.requests
-        isExporting = true; exportNotice = nil; exportError = nil
-        let task = Task.detached(priority: .utility) { try MeetingFileExporter.write(archive, requests: requests, to: folder) }
+        isExporting = true
+        exportNotice = nil
+        exportError = nil
+        let task = Task.detached(priority: .utility) {
+            try MeetingFileExporter.write(archive, requests: requests, to: folder)
+        }
         exportTask = task
-        defer { isExporting = false; exportTask = nil }
+        defer {
+            isExporting = false
+            exportTask = nil
+        }
         do {
             exportedFiles = try await task.value
             exportNotice = "Сохранено: беседа и журнал ИИ · 4 файла"
         } catch {
-            exportError = "Не удалось сохранить встречу: \(error.localizedDescription) Текст остаётся в приложении."
+            exportError =
+                "Не удалось сохранить встречу: \(error.localizedDescription) Текст остаётся в приложении."
         }
     }
 
     func waitForExportBeforeClosing() async -> Bool {
         guard let exportTask else { return true }
-        do { _ = try await exportTask.value; return true }
-        catch { return false }
+        do {
+            _ = try await exportTask.value
+            return true
+        } catch { return false }
     }
 
     func showExportFolder() {
         guard let exportFolder else { return }
-        if !NSWorkspace.shared.open(exportFolder) { exportError = MeetingExportError.folderUnavailable.localizedDescription }
+        if !NSWorkspace.shared.open(exportFolder) {
+            exportError = MeetingExportError.folderUnavailable.localizedDescription
+        }
     }
 
     func showExportedFiles() {
@@ -572,21 +834,34 @@ final class MeetingModel: ObservableObject {
 
     func loadDemo() {
         guard state == .idle else { return }
-        clear(); isDemo = true
+        clear()
+        isDemo = true
         status = "Пример интерфейса · звук выключен"
         let now = Date()
-        store.upsert(.init(id: UUID(), speaker: .me, startedAt: now,
-            text: "Предлагаю сначала согласовать цель пилота и критерии приёмки.", isFinal: true))
-        store.upsert(.init(id: UUID(), speaker: .remote, startedAt: now.addingTimeInterval(1),
-            text: "Как нам понять, что пилот действительно принёс пользу?", isFinal: true))
+        store.upsert(
+            .init(
+                id: UUID(), speaker: .me, startedAt: now,
+                text: "Предлагаю сначала согласовать цель пилота и критерии приёмки.", isFinal: true
+            ))
+        store.upsert(
+            .init(
+                id: UUID(), speaker: .remote, startedAt: now.addingTimeInterval(1),
+                text: "Как нам понять, что пилот действительно принёс пользу?", isFinal: true))
         let examples = [
-            ("Веди конспект встречи", "- Задача: согласовать цель пилота.\n- Критерии приёмки пока не определены."),
+            (
+                "Веди конспект встречи",
+                "- Задача: согласовать цель пилота.\n- Критерии приёмки пока не определены."
+            ),
             ("Что согласовать до запуска?", "Цель, метрику успеха, срок и ответственного."),
-            ("Как понять, что пилот принёс пользу?", "Сравнить выбранную метрику до и после пилота. Критерий успеха согласовать до запуска.")
+            (
+                "Как понять, что пилот принёс пользу?",
+                "Сравнить выбранную метрику до и после пилота. Критерий успеха согласовать до запуска."
+            ),
         ]
         for (index, example) in examples.enumerated() {
             let id = UUID()
-            answerHistory.begin(id: id, question: example.0, at: now.addingTimeInterval(Double(index * 30)))
+            answerHistory.begin(
+                id: id, question: example.0, at: now.addingTimeInterval(Double(index * 30)))
             answerHistory.append(example.1, to: id)
             answerHistory.finish(id: id)
         }
