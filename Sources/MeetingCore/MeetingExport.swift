@@ -9,10 +9,14 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
     public let transcript: [TranscriptLine]
     public let answers: [AnswerMessage]
 
-    public init(meetingID: UUID, savedAt: Date = Date(), context: String,
-                transcript: [TranscriptLine], answersNewestFirst: [AnswerMessage]) {
+    public init(
+        meetingID: UUID, savedAt: Date = Date(), context: String,
+        transcript: [TranscriptLine], answersNewestFirst: [AnswerMessage]
+    ) {
         schemaVersion = 1
-        self.meetingID = meetingID; self.savedAt = savedAt; self.context = context
+        self.meetingID = meetingID
+        self.savedAt = savedAt
+        self.context = context
         self.transcript = transcript
         answers = answersNewestFirst.reversed()
     }
@@ -32,7 +36,9 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
     }
 
     public var markdown: String {
-        var sections = ["# Встреча\n\nСохранено: \(Self.timestamp(savedAt))\n\nID встречи: `\(meetingID.uuidString)`"]
+        var sections = [
+            "# Встреча\n\nСохранено: \(Self.timestamp(savedAt))\n\nID встречи: `\(meetingID.uuidString)`"
+        ]
         if !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("## Контекст встречи\n\n\(context)")
         }
@@ -42,8 +48,10 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
         if !transcript.isEmpty {
             let lines = transcript.map { line in
                 let draft = line.isFinal ? "" : " · черновик"
-                let text = line.text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
-                return "### \(time.string(from: line.startedAt)) · \(line.speaker.label)\(draft)\n\n\(text)"
+                let text = line.text.components(separatedBy: "\n").map { "> " + $0 }.joined(
+                    separator: "\n")
+                return
+                    "### \(time.string(from: line.startedAt)) · \(line.speaker.label)\(draft)\n\n\(text)"
             }
             sections.append("## Разговор\n\n" + lines.joined(separator: "\n\n"))
         }
@@ -55,9 +63,11 @@ public struct MeetingArchive: Codable, Equatable, Sendable {
                 case .streaming: status = " · формируется"
                 case .interrupted: status = " · не завершён"
                 }
-                let question = answer.question.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
+                let question = answer.question.components(separatedBy: "\n").map { "> " + $0 }
+                    .joined(separator: "\n")
                 let text = answer.text.isEmpty ? "_Ответ ещё не получен._" : answer.text
-                return "### \(time.string(from: answer.createdAt)) · ИИ\(status)\n\n\(question)\n\n\(text)"
+                return
+                    "### \(time.string(from: answer.createdAt)) · ИИ\(status)\n\n\(question)\n\n\(text)"
             }
             sections.append("## Ответы ИИ\n\n" + messages.joined(separator: "\n\n---\n\n"))
         }
@@ -93,8 +103,10 @@ public enum MeetingExportFolder {
 
     public static func validate(_ folder: URL) throws {
         var directory: ObjCBool = false
-        guard folder.isFileURL, FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory),
-              directory.boolValue else { throw MeetingExportError.folderUnavailable }
+        guard folder.isFileURL,
+            FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory),
+            directory.boolValue
+        else { throw MeetingExportError.folderUnavailable }
     }
 }
 
@@ -107,8 +119,47 @@ public struct MeetingExportFiles: Sendable {
 }
 
 public enum MeetingFileExporter {
-    public static func write(_ archive: MeetingArchive, requests: [AIInteraction] = [],
-                             to folder: URL) throws -> MeetingExportFiles {
+    /// Root/yyyy/MM/dd for the given moment, in the user's calendar.
+    public static func datedFolder(in root: URL, for date: Date) -> URL {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return root.appendingPathComponent(
+            String(format: "%04d", parts.year ?? 0), isDirectory: true
+        )
+        .appendingPathComponent(String(format: "%02d", parts.month ?? 0), isDirectory: true)
+        .appendingPathComponent(String(format: "%02d", parts.day ?? 0), isDirectory: true)
+    }
+
+    /// Saves the meeting. With `existing` the same four files are updated in place
+    /// (autosave of one meeting); otherwise a new set is created under root/yyyy/MM/dd.
+    public static func save(
+        _ archive: MeetingArchive, requests: [AIInteraction] = [],
+        root: URL, existing: MeetingExportFiles? = nil
+    ) throws -> MeetingExportFiles {
+        try MeetingExportFolder.validate(root)
+        let manager = FileManager.default
+        if let existing,
+            manager.fileExists(atPath: existing.markdown.deletingLastPathComponent().path)
+        {
+            let journal = MeetingAIJournal(archive: archive, requests: requests)
+            let data = try [
+                Data(archive.markdown.utf8), archive.jsonData(),
+                Data(journal.markdown.utf8), journal.jsonData(),
+            ]
+            for (url, contents) in zip(existing.urls, data) {
+                try contents.write(to: url, options: .atomic)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+            return existing
+        }
+        let folder = datedFolder(in: root, for: archive.savedAt)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try write(archive, requests: requests, to: folder)
+    }
+
+    public static func write(
+        _ archive: MeetingArchive, requests: [AIInteraction] = [],
+        to folder: URL
+    ) throws -> MeetingExportFiles {
         try MeetingExportFolder.validate(folder)
         let manager = FileManager.default
         let stamp = DateFormatter()
@@ -116,19 +167,28 @@ public enum MeetingFileExporter {
         stamp.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let base = "Встреча-" + stamp.string(from: archive.savedAt)
         let suffixes = [".md", ".json", "-ИИ.md", "-ИИ.json"]
-        var stem = base, copy = 1
-        while suffixes.contains(where: { manager.fileExists(atPath: folder.appendingPathComponent(stem + $0).path) }) {
-            copy += 1; stem = base + " (\(copy))"
+        var stem = base
+        var copy = 1
+        while suffixes.contains(where: {
+            manager.fileExists(atPath: folder.appendingPathComponent(stem + $0).path)
+        }) {
+            copy += 1
+            stem = base + " (\(copy))"
         }
-        let files = MeetingExportFiles(markdown: folder.appendingPathComponent(stem + ".md"),
+        let files = MeetingExportFiles(
+            markdown: folder.appendingPathComponent(stem + ".md"),
             json: folder.appendingPathComponent(stem + ".json"),
             aiMarkdown: folder.appendingPathComponent(stem + "-ИИ.md"),
             aiJSON: folder.appendingPathComponent(stem + "-ИИ.json"))
         let journal = MeetingAIJournal(archive: archive, requests: requests)
-        let data = try [Data(archive.markdown.utf8), archive.jsonData(),
-            Data(journal.markdown.utf8), journal.jsonData()]
-        let staging = folder.appendingPathComponent(".MeetingAssist-export-" + UUID().uuidString, isDirectory: true)
-        try manager.createDirectory(at: staging, withIntermediateDirectories: false,
+        let data = try [
+            Data(archive.markdown.utf8), archive.jsonData(),
+            Data(journal.markdown.utf8), journal.jsonData(),
+        ]
+        let staging = folder.appendingPathComponent(
+            ".MeetingAssist-export-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(
+            at: staging, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
         // Prepare all four snapshots before publishing. Never replace an existing file.

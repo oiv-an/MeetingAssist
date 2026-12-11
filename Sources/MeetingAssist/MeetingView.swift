@@ -93,9 +93,11 @@ struct MeetingView: View {
                     Task { await model.saveMeeting() }
                 }
                 .disabled(!model.hasTextToExport || model.isExporting)
-                .help("Сохранить расшифровку и все ответы ИИ в Markdown и JSON")
-                Button("Очистить", action: model.clear).disabled(
-                    !model.canStart || model.isExporting)
+                .help("Встреча сохраняется автоматически. Кнопка сохраняет прямо сейчас.")
+                Button("Очистить") { Task { await model.saveAndClear() } }.disabled(
+                    !model.canStart || model.isExporting
+                )
+                .help("Сохранить встречу и начать новую")
             }.font(.system(size: 11))
         }
         .padding(22)
@@ -564,14 +566,18 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Папка для встреч").font(.headline)
             Text(
-                "Кнопка «Сохранить встречу» создаёт четыре файла: беседу и отдельный журнал работы ИИ, каждый в Markdown и JSON."
+                "Встреча сохраняется автоматически: каждые 30 секунд во время прослушивания, при остановке, перед очисткой и при выходе. Четыре файла: беседа и отдельный журнал работы ИИ, каждый в Markdown и JSON."
             )
             .font(.system(size: 12)).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 12) {
-                Label(model.exportFolder?.path ?? "Папка не выбрана", systemImage: "folder")
-                    .font(.system(size: 12)).textSelection(.enabled)
-                    .lineLimit(4).truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Label(
+                    model.exportFolder?.path
+                        ?? (MeetingModel.defaultExportFolder.path + " (по умолчанию)"),
+                    systemImage: "folder"
+                )
+                .font(.system(size: 12)).textSelection(.enabled)
+                .lineLimit(4).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 HStack {
                     Button("Выбрать папку…", action: model.chooseExportFolder).disabled(
                         model.isExporting)
@@ -593,7 +599,7 @@ struct SettingsView: View {
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Text(
-                "Папка запоминается после выбора. Каждое сохранение создаёт новый комплект файлов с датой и временем. Сохранённые встречи остаются на диске после закрытия приложения."
+                "Внутри папки встречи раскладываются по датам: год/месяц/день, например 2026/12/11. Одна встреча — один комплект файлов, он обновляется по ходу разговора. Папка запоминается после выбора."
             )
             .font(.system(size: 12)).foregroundStyle(.secondary)
             if let error = model.exportError { Text(error).font(.caption).foregroundStyle(.orange) }

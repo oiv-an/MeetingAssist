@@ -94,7 +94,10 @@ try:
             assert result.returncode == 0, (result.stdout, result.stderr)
             assert "BATCHING_MODEL_OK" in result.stdout, result.stdout
             for name in ("success", "failure", "cancelled"):
-                folder = Path(directory) / name
+                # Meetings are saved into year/month/day subfolders.
+                folders = [path for path in (Path(directory) / name).glob("*/*/*") if path.is_dir()]
+                assert len(folders) == 1, folders
+                folder = folders[0]
                 files = list(folder.iterdir())
                 assert len(files) == 4, files
                 journal = json.loads(next(folder.glob("*-ИИ.json")).read_text())

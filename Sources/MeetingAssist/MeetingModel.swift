@@ -105,6 +105,8 @@ final class MeetingModel: ObservableObject {
     private var credentialFailure: String?
     private var meetingID = UUID()
     private var exportTask: Task<MeetingExportFiles, Error>?
+    private var lastSavedSignature = ""
+    private var lastAutosaveAt = Date.distantPast
 
     init(loadSettings: Bool = true, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -534,6 +536,10 @@ final class MeetingModel: ObservableObject {
 
     private func tick() {
         guard state == .listening else { return }
+        if autosaves, needsSave, !isExporting, Date().timeIntervalSince(lastAutosaveAt) >= 30 {
+            lastAutosaveAt = Date()
+            Task { await saveMeeting() }
+        }
         for speaker in Speaker.allCases {
             if var segmenter = segmenters[speaker] {
                 if let chunk = segmenter.preview() { previews[speaker] = chunk }
@@ -635,6 +641,7 @@ final class MeetingModel: ObservableObject {
         status = "Прослушивание остановлено"
         remoteLevel = 0
         micLevel = 0
+        if autosaves { await saveMeeting() }
     }
 
     func acceptRecognizedLine(_ line: TranscriptLine) {
@@ -758,9 +765,47 @@ final class MeetingModel: ObservableObject {
         asrSeconds = nil
         isDemo = false
         meetingID = UUID()
+        lastSavedSignature = ""
+        lastAutosaveAt = .distantPast
         exportNotice = nil
         exportError = nil
         exportedFiles = nil
+    }
+
+    /// Saves the current meeting first; clears only when nothing is lost.
+    func saveAndClear() async {
+        guard state == .idle else { return }
+        if !isDemo, needsSave, !(await saveMeeting()) { return }
+        clear()
+    }
+
+    /// Real meetings are saved automatically; demo and fixture models are not.
+    private var autosaves: Bool { savesAppearance && !isDemo }
+
+    private var exportSignature: String {
+        let lastLine = store.lines.last
+        return "\(store.lines.count)|\(lastLine?.id.uuidString ?? "")|\(lastLine?.text.count ?? 0)|"
+            + "\(lastLine?.isFinal ?? false)|\(aiInteractions.requests.count)|"
+            + "\(answerHistory.messages.count)|\(answerHistory.messages.first?.text.count ?? 0)|\(brief.count)"
+    }
+
+    /// True when the meeting has content that is not yet on disk.
+    var needsSave: Bool { hasTextToExport && exportSignature != lastSavedSignature }
+
+    static var defaultExportFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MeetingAssist", isDirectory: true)
+    }
+
+    /// The chosen folder, or ~/Documents/MeetingAssist when none is chosen or it disappeared.
+    private func resolvedExportFolder() throws -> URL {
+        if let exportFolder, (try? MeetingExportFolder.validate(exportFolder)) != nil {
+            return exportFolder
+        }
+        let folder = Self.defaultExportFolder
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try setExportFolder(folder)
+        return folder.standardizedFileURL
     }
 
     func chooseExportFolder() {
@@ -780,23 +825,33 @@ final class MeetingModel: ObservableObject {
     func setExportFolder(_ folder: URL) throws {
         try MeetingExportFolder.validate(folder)
         if !isDemo { try MeetingExportFolder.save(folder, to: defaults) }
+        if exportFolder != folder.standardizedFileURL { exportedFiles = nil }
         exportFolder = folder.standardizedFileURL
         exportError = nil
     }
 
-    func saveMeeting() async {
-        guard hasTextToExport, !isExporting else { return }
-        if exportFolder == nil { chooseExportFolder() }
-        guard let folder = exportFolder else { return }
+    /// Writes the meeting to root/yyyy/MM/dd. Repeated saves of one meeting update the same files.
+    @discardableResult
+    func saveMeeting() async -> Bool {
+        while isExporting { try? await Task.sleep(nanoseconds: 50_000_000) }
+        guard hasTextToExport else { return true }
+        let root: URL
+        do { root = try resolvedExportFolder() } catch {
+            exportError =
+                "Не удалось сохранить встречу: \(error.localizedDescription) Текст остаётся в приложении."
+            return false
+        }
         let archive = MeetingArchive(
             meetingID: meetingID, context: brief,
             transcript: store.lines, answersNewestFirst: answerHistory.messages)
         let requests = aiInteractions.requests
+        let existing = exportedFiles
+        let signature = exportSignature
         isExporting = true
-        exportNotice = nil
         exportError = nil
         let task = Task.detached(priority: .utility) {
-            try MeetingFileExporter.write(archive, requests: requests, to: folder)
+            try MeetingFileExporter.save(
+                archive, requests: requests, root: root, existing: existing)
         }
         exportTask = task
         defer {
@@ -805,20 +860,28 @@ final class MeetingModel: ObservableObject {
         }
         do {
             exportedFiles = try await task.value
-            exportNotice = "Сохранено: беседа и журнал ИИ · 4 файла"
+            lastSavedSignature = signature
+            let time = DateFormatter.localizedString(
+                from: Date(), dateStyle: .none, timeStyle: .short)
+            exportNotice = "Сохранено \(time) · беседа и журнал ИИ"
+            return true
         } catch {
             exportError =
                 "Не удалось сохранить встречу: \(error.localizedDescription) Текст остаётся в приложении."
+            return false
         }
     }
 
     func waitForExportBeforeClosing() async -> Bool {
+        if autosaves && needsSave { return await saveMeeting() }
         guard let exportTask else { return true }
         do {
             _ = try await exportTask.value
             return true
         } catch { return false }
     }
+
+    var needsSaveBeforeClosing: Bool { isExporting || (autosaves && needsSave) }
 
     func showExportFolder() {
         guard let exportFolder else { return }
